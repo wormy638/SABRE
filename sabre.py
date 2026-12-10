@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import stat
 import struct
 import sys
 import tempfile
@@ -21,6 +22,7 @@ import uuid
 from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from urllib.parse import urlsplit
 
 
 class SabreAnalyzer:
@@ -28,19 +30,23 @@ class SabreAnalyzer:
 
     # Pre-compiled heuristic regex patterns
     IP_PATTERN = re.compile(
-        r"\b(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}"
-        r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\b"
+        r"(?<![0-9a-zA-Z._-])(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}"
+        r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(?![0-9a-zA-Z._-])"
     )
     URL_PATTERN = re.compile(
-        r"\bhttps?://[a-zA-Z0-9][-a-zA-Z0-9.]*\.[a-zA-Z]{2,}(?::\d{1,5})?(?:/[^\s\"'<>\x00]*)?",
+        r"\bhttps?://(?:(?:[a-zA-Z0-9][-a-zA-Z0-9.]*\.[a-zA-Z]{2,})|"
+        r"(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}"
+        r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9]))"
+        r"(?::\d{1,5})?(?:/[^\s\"'<>\x00]*)?",
         re.IGNORECASE,
     )
     DOMAIN_PATTERN = re.compile(
         r"\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+([a-zA-Z]{2,24})\b"
     )
     URI_PATTERN = re.compile(
-        r"(?<![a-zA-Z0-9_/:.\\])/(?:[a-zA-Z0-9_.-]+/)*[a-zA-Z0-9_.-]+"
-        r"(?:\?[a-zA-Z0-9_=&%;.-]+|\.(?:php|asp|aspx|jsp|cgi|bin|dat|dll|exe|ps1|sh))\b",
+        r"(?<![a-zA-Z0-9_/:.\\])/(?:[a-zA-Z0-9_.-]{1,64}/){0,12}[a-zA-Z0-9_.-]{1,64}"
+        r"(?:\?[a-zA-Z0-9_=&%;.-]*|\.(?:php|asp|aspx|jsp|cgi|bin|dat|dll|exe|ps1|sh)\b)"
+        r"(?![a-zA-Z0-9_=&%;.-])",
         re.IGNORECASE,
     )
     REGISTRY_PATTERN = re.compile(
@@ -52,11 +58,30 @@ class SabreAnalyzer:
         re.IGNORECASE,
     )
     MUTEX_PATTERN = re.compile(
-        r"(?<![$a-zA-Z0-9_\\])(?:Global\\[a-zA-Z0-9_.\-{}]+|Local\\[a-zA-Z0-9_.\-{}]+|"
+        r"(?<![$a-zA-Z0-9_.\-{}\\])(?:Global\\[a-zA-Z0-9_.\-{}]+|Local\\[a-zA-Z0-9_.\-{}]+|"
         r"BaseNamedObjects\\[a-zA-Z0-9_.\-{}]+|"
-        r"[a-zA-Z0-9_.\-{}]*Mutex[a-zA-Z0-9_.\-{}]*)\b"
+        r"[a-zA-Z0-9_.\-{}]*Mutex[a-zA-Z0-9_.\-{}]*)(?![a-zA-Z0-9_.\-{}])"
     )
     UNSAFE_FILENAME_PATTERN = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+    CONTROL_CHAR_PATTERN = re.compile(r"[\x00-\x1f\x7f\u0085\u2028\u2029]")
+    SURICATA_MSG_UNSAFE_PATTERN = re.compile(r'["\\;\x00-\x1f\x7f-\xff]')
+    SENSITIVE_QUERY_PARAM_PATTERN = re.compile(
+        r"([?&;])(token|key|secret|auth|password|passwd|pwd|email|session|sid|jwt|bearer|api_key|apikey|access_token)=([^&#;]*)",
+        re.IGNORECASE,
+    )
+
+    # Per-string length ceiling for heuristic regex scanning (prevents ReDoS on huge printable blobs)
+    MAX_REGEX_STRING_LENGTH = 4096
+
+    # Reserved Windows DOS device names that cannot be used as output file stems
+    WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
+        {"CON", "PRN", "AUX", "NUL"}
+        | {f"COM{i}" for i in range(1, 10)}
+        | {f"LPT{i}" for i in range(1, 10)}
+    )
+
+    # Common .NET / OS runtime namespace prefixes that mimic domains (.io, .net)
+    BENIGN_NAMESPACE_PREFIXES = ("system.", "microsoft.", "mscorlib.", "windows.")
 
     # Pre-compiled binary header structs
     PE_OFFSET_STRUCT = struct.Struct("<I")
@@ -152,12 +177,18 @@ class SabreAnalyzer:
         include_private_ips: bool = False,
         demo_fallbacks: bool = False,
         max_file_size_mb: int = 100,
+        redact_query_values: bool = False,
     ):
         self.sample_dir = Path(sample_dir)
+        if int(min_string_length) < 3:
+            print(f"[*] Note: min_string_length ({min_string_length}) clamped to minimum supported value of 3.")
         self.min_string_length = max(3, int(min_string_length))
         self.recursive = recursive
         self.include_private_ips = include_private_ips
         self.demo_fallbacks = demo_fallbacks
+        self.redact_query_values = redact_query_values
+        if int(max_file_size_mb) < 1:
+            print(f"[*] Note: max_file_size_mb ({max_file_size_mb}) clamped to minimum supported value of 1 MB.")
         self.max_file_size_bytes = max(1, int(max_file_size_mb)) * 1024 * 1024
         self._seen_output_names: Dict[str, str] = {}
 
@@ -185,7 +216,7 @@ class SabreAnalyzer:
         iterator = self.sample_dir.rglob("*") if self.recursive else self.sample_dir.iterdir()
         files = sorted([
             f for f in iterator
-            if f.is_file() and f.suffix.lower() != ".md"
+            if not f.is_symlink() and f.is_file() and f.suffix.lower() != ".md"
         ])
         if not files:
             print(f"[-] No sample files found in '{self.sample_dir}/'. Add binaries to analyze.")
@@ -205,8 +236,42 @@ class SabreAnalyzer:
                 print(f"[!] Unexpected error analyzing '{file_path}': {exc}")
         return results
 
+    def _open_regular_file_nofollow(self, file_path: Path, enforce_sample_dir: bool = True):
+        """Opens a regular file safely without following symlinks and verifies inode identity."""
+        if file_path.is_symlink():
+            raise OSError(f"Refusing to read symbolic link: {file_path}")
+
+        if enforce_sample_dir:
+            resolved_root = self.sample_dir.resolve()
+            resolved_target = file_path.resolve()
+            try:
+                resolved_target.relative_to(resolved_root)
+            except ValueError as exc:
+                raise OSError(f"Refusing to read file outside sample directory: {file_path}") from exc
+
+        lstat_res = file_path.lstat()
+        if not stat.S_ISREG(lstat_res.st_mode):
+            raise OSError(f"Refusing to read non-regular file: {file_path}")
+
+        open_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(file_path), open_flags)
+        try:
+            fstat_res = os.fstat(fd)
+            if not stat.S_ISREG(fstat_res.st_mode):
+                raise OSError(f"Opened target is not a regular file: {file_path}")
+            if (
+                lstat_res.st_ino != 0
+                and fstat_res.st_ino != 0
+                and (fstat_res.st_dev, fstat_res.st_ino) != (lstat_res.st_dev, lstat_res.st_ino)
+            ):
+                raise OSError(f"File identity changed during open (TOCTOU detected): {file_path}")
+            return os.fdopen(fd, "rb")
+        except Exception:
+            os.close(fd)
+            raise
+
     def _read_sample_bytes(self, file_path: Path) -> Tuple[bytes, Dict[str, str], int]:
-        """Opens the file once (avoiding TOCTOU stat races), hashes full content, and caps memory buffer."""
+        """Opens the file once (rejecting symlinks and TOCTOU stat races), hashes full content, and caps memory buffer."""
         md5_hash = hashlib.md5()
         sha1_hash = hashlib.sha1()
         sha256_hash = hashlib.sha256()
@@ -214,7 +279,7 @@ class SabreAnalyzer:
         captured_chunks: List[bytes] = []
         captured_bytes = 0
 
-        with open(file_path, "rb") as f:
+        with self._open_regular_file_nofollow(file_path, enforce_sample_dir=True) as f:
             file_size = os.fstat(f.fileno()).st_size
             while True:
                 chunk = f.read(65536)
@@ -243,8 +308,8 @@ class SabreAnalyzer:
         return b"".join(captured_chunks), hashes, file_size
 
     def _hash_file(self, file_path: Path) -> str:
-        """Computes the SHA-256 hex digest of a file."""
-        with open(file_path, "rb") as f:
+        """Computes the SHA-256 hex digest of a file (retained as a standalone helper for external callers)."""
+        with self._open_regular_file_nofollow(Path(file_path), enforce_sample_dir=False) as f:
             if hasattr(hashlib, "file_digest"):
                 return hashlib.file_digest(f, "sha256").hexdigest()
             sha256_hash = hashlib.sha256()
@@ -309,26 +374,25 @@ class SabreAnalyzer:
 
                 sections: List[Dict[str, Any]] = []
                 sec_table_offset = opt_offset + opt_header_size
-                mv = memoryview(content)
-                for i in range(min(num_sections, 64)):
-                    sec_offset = sec_table_offset + (i * 40)
-                    if sec_offset + 40 > len(content):
-                        break
-                    raw_name = content[sec_offset : sec_offset + 8].split(b"\x00", 1)[0]
-                    sec_name = raw_name.decode("latin-1", errors="replace").strip()
-                    vsize, _, raw_size, raw_ptr = self.PE_SECTION_STRUCT.unpack_from(content, sec_offset + 8)
-                    if 0 <= raw_ptr < len(content) and raw_size > 0:
-                        end_ptr = min(len(content), raw_ptr + raw_size)
-                        sec_entropy = self._calculate_entropy(mv[raw_ptr:end_ptr])
-                    else:
-                        sec_entropy = 0.0
-                    sections.append({
-                        "name": sec_name or f"sec_{i}",
-                        "virtual_size": vsize,
-                        "raw_size": raw_size,
-                        "entropy": sec_entropy,
-                    })
-                mv.release()
+                with memoryview(content) as mv:
+                    for i in range(min(num_sections, 64)):
+                        sec_offset = sec_table_offset + (i * 40)
+                        if sec_offset + 40 > len(content):
+                            break
+                        raw_name = content[sec_offset : sec_offset + 8].split(b"\x00", 1)[0]
+                        sec_name = raw_name.decode("latin-1", errors="replace").strip()
+                        vsize, _, raw_size, raw_ptr = self.PE_SECTION_STRUCT.unpack_from(content, sec_offset + 8)
+                        if 0 <= raw_ptr < len(content) and raw_size > 0:
+                            end_ptr = min(len(content), raw_ptr + raw_size)
+                            sec_entropy = self._calculate_entropy(mv[raw_ptr:end_ptr])
+                        else:
+                            sec_entropy = 0.0
+                        sections.append({
+                            "name": sec_name or f"sec_{i}",
+                            "virtual_size": vsize,
+                            "raw_size": raw_size,
+                            "entropy": sec_entropy,
+                        })
 
                 metadata["pe_info"] = {
                     "architecture": self.PE_MACHINE_TYPES.get(machine, f"0x{machine:04x}"),
@@ -351,11 +415,11 @@ class SabreAnalyzer:
 
     def _extract_strings(self, file_or_bytes: Any, min_length: Optional[int] = None) -> List[str]:
         """Extracts both ASCII and UTF-16LE (wide-char) printable strings from binary content."""
-        min_len = self.min_string_length if min_length is None else max(1, int(min_length))
-        if isinstance(file_or_bytes, (bytes, bytearray)):
+        min_len = self.min_string_length if min_length is None else max(3, int(min_length))
+        if isinstance(file_or_bytes, (bytes, bytearray, memoryview)):
             content = bytes(file_or_bytes)
         else:
-            with open(file_or_bytes, "rb") as f:
+            with self._open_regular_file_nofollow(Path(file_or_bytes), enforce_sample_dir=False) as f:
                 content = f.read(self.max_file_size_bytes)
 
         if min_len == self.min_string_length:
@@ -394,7 +458,8 @@ class SabreAnalyzer:
 
         # Filter common PE version numbers (e.g., 1.0.0.0, 4.0.30319.1, 6.0.6000.16386)
         octets = [int(o) for o in ip_str.split(".")]
-        if octets[0] in (0, 1, 2, 4, 5, 6, 10) and octets[1] == 0 and octets[2] == 0:
+        version_first_octets = (0, 1, 2, 4, 5, 6) if self.include_private_ips else (0, 1, 2, 4, 5, 6, 10)
+        if octets[0] in version_first_octets and octets[1] == 0 and octets[2] == 0:
             return False
 
         if self.include_private_ips:
@@ -413,6 +478,14 @@ class SabreAnalyzer:
 
         tld = labels[-1]
         if tld in self.IGNORED_PSEUDO_TLDS or tld not in self.COMMON_VALID_TLDS:
+            return False
+
+        # Exclude ELF shared library names (e.g., libc.so, libpthread.so, ld-linux-x86-64.so)
+        if tld == "so" and (candidate.startswith("lib") or candidate.startswith("ld-")):
+            return False
+
+        # Exclude common .NET / Windows runtime namespaces (e.g., System.IO, System.Net)
+        if candidate.startswith(self.BENIGN_NAMESPACE_PREFIXES):
             return False
 
         # Disallow purely numeric labels or labels starting/ending with hyphens or underscores
@@ -437,52 +510,74 @@ class SabreAnalyzer:
         found_mutexes = set()
         found_registry = set()
 
-        for s in strings:
-            # Skip obvious C++ mangled symbols and XML declarations for URL/URI parsing
-            is_mangled_or_xml = s.startswith("?") or s.startswith("<?xml")
-            s_without_urls = s
+        for raw_s in strings:
+            # Bound individual string length scanned by regexes to prevent ReDoS on huge printable blobs
+            chunks = raw_s.split() if len(raw_s) > self.MAX_REGEX_STRING_LENGTH else (raw_s,)
+            for s in chunks:
+                if len(s) > self.MAX_REGEX_STRING_LENGTH:
+                    s = s[: self.MAX_REGEX_STRING_LENGTH]
 
-            # 1. Full URLs
-            if not is_mangled_or_xml and ("http://" in s.lower() or "https://" in s.lower()):
-                for url in self.URL_PATTERN.findall(s):
-                    cleaned_url = url.rstrip(".,;)'\"]}>")
-                    s_without_urls = s_without_urls.replace(url, " ")
-                    # Skip benign certificate/schema URLs
-                    lower_url = cleaned_url.lower()
-                    if not any(b in lower_url for b in self.BENIGN_DOMAIN_SUFFIXES):
+                # Skip obvious C++ mangled symbols and XML declarations for URL/URI parsing
+                is_mangled_or_xml = s.startswith("?") or s.startswith("<?xml")
+                s_without_urls = s
+
+                # 1. Full URLs (domain or IPv4 hosts; benign allowlist checked on hostname only)
+                lower_s = s.lower()
+                if not is_mangled_or_xml and ("http://" in lower_s or "https://" in lower_s):
+                    for url in self.URL_PATTERN.findall(s):
+                        cleaned_url = url.rstrip(".,;)'\"]}>")
+                        s_without_urls = s_without_urls.replace(url, " ")
+                        parsed = urlsplit(cleaned_url)
+                        host = (parsed.hostname or "").lower()
+                        if not host:
+                            continue
+                        if any(host == b or host.endswith("." + b) for b in self.BENIGN_DOMAIN_SUFFIXES):
+                            continue
+                        host_is_ip = self._is_valid_ip(host)
+                        host_is_domain = (not host_is_ip) and self._is_valid_domain(host)
+                        if not (host_is_ip or host_is_domain):
+                            continue
                         found_urls.add(cleaned_url)
-                        # Also extract URI path from URL if present
-                        parts = cleaned_url.split("/", 3)
-                        if len(parts) == 4 and parts[3]:
-                            found_uris.add("/" + parts[3])
+                        if host_is_ip:
+                            found_ips.add(host)
+                        elif host_is_domain:
+                            found_domains.add(host)
+                        # Extract URI path + query from URL (stripping client-side #fragment)
+                        uri_candidate = parsed.path or ""
+                        if parsed.query:
+                            uri_candidate = f"{uri_candidate}?{parsed.query}"
+                        if len(uri_candidate) >= 2 and uri_candidate.startswith("/"):
+                            found_uris.add(uri_candidate)
 
-            # 2. IPv4 Addresses
-            for ip in self.IP_PATTERN.findall(s):
-                if self._is_valid_ip(ip):
-                    found_ips.add(ip)
+                # 2. IPv4 Addresses
+                for ip in self.IP_PATTERN.findall(s):
+                    if self._is_valid_ip(ip):
+                        found_ips.add(ip)
 
-            # 3. Domains
-            for match in self.DOMAIN_PATTERN.finditer(s):
-                domain = match.group(0)
-                if self._is_valid_domain(domain):
-                    found_domains.add(domain.lower())
+                # 3. Standalone Domains (searched on string with full URLs removed)
+                for match in self.DOMAIN_PATTERN.finditer(s_without_urls):
+                    domain = match.group(0)
+                    if self._is_valid_domain(domain):
+                        found_domains.add(domain.lower())
 
-            # 4. Standalone URI Paths (searched on string with full URLs removed)
-            if not is_mangled_or_xml:
-                for uri in self.URI_PATTERN.findall(s_without_urls):
-                    if len(uri) >= 4 and not uri.startswith("//"):
-                        found_uris.add(uri)
+                # 4. Standalone URI Paths (searched on string with full URLs removed)
+                if not is_mangled_or_xml and "/" in s_without_urls:
+                    for uri in self.URI_PATTERN.findall(s_without_urls):
+                        if len(uri) >= 4 and not uri.startswith("//"):
+                            found_uris.add(uri)
 
-            # 5. Registry Keys
-            for reg in self.REGISTRY_PATTERN.findall(s):
-                cleaned_reg = reg.strip().rstrip("\\")
-                if len(cleaned_reg) >= 12:
-                    found_registry.add(cleaned_reg)
+                # 5. Registry Keys
+                if "\\" in s:
+                    for reg in self.REGISTRY_PATTERN.findall(s):
+                        cleaned_reg = reg.strip().rstrip("\\")
+                        if len(cleaned_reg) >= 12:
+                            found_registry.add(cleaned_reg)
 
-            # 6. Mutexes
-            for mtx in self.MUTEX_PATTERN.findall(s):
-                if mtx not in self.IGNORED_MUTEX_TOKENS and len(mtx) >= 6:
-                    found_mutexes.add(mtx)
+                # 6. Mutexes (fast-path pre-check before regex)
+                if "Mutex" in s or "Global\\" in s or "Local\\" in s or "BaseNamedObjects\\" in s:
+                    for mtx in self.MUTEX_PATTERN.findall(s):
+                        if mtx not in self.IGNORED_MUTEX_TOKENS and len(mtx) >= 6:
+                            found_mutexes.add(mtx)
 
         return {
             "c2_ips": sorted(found_ips),
@@ -497,8 +592,10 @@ class SabreAnalyzer:
         }
 
     def _resolve_output_stem(self, filename: str, sha256_hex: str) -> str:
-        """Sanitizes filename for output paths and prevents overwrite collisions in recursive scans."""
+        """Sanitizes filename for output paths, avoids Windows reserved device names, and prevents collisions."""
         safe_name = self.UNSAFE_FILENAME_PATTERN.sub("_", filename).strip(" .") or "sample"
+        if safe_name.split(".", 1)[0].upper() in self.WINDOWS_RESERVED_DEVICE_NAMES:
+            safe_name = f"_{safe_name}"
         prev_hash = self._seen_output_names.get(safe_name)
         if prev_hash is not None and prev_hash != sha256_hex:
             safe_name = f"{safe_name}_{sha256_hex[:8]}"
@@ -604,9 +701,17 @@ class SabreAnalyzer:
         self._export_sigma(artifact_data)
         return artifact_data
 
+    @classmethod
+    def _redact_sensitive_query_params(cls, url_or_uri: str) -> str:
+        """Masks sensitive query parameter values (tokens, keys, emails, sessions) to prevent PII/secret leakage."""
+        return cls.SENSITIVE_QUERY_PARAM_PATTERN.sub(r"\1\2=[REDACTED]", url_or_uri)
+
     def _export_rfc(self, data: Dict[str, Any]) -> Path:
         metadata = data.get("metadata", {})
-        network_iocs = data.get("c2_ips", []) + data.get("c2_domains", []) + data.get("c2_urls", [])
+        c2_urls = data.get("c2_urls", [])
+        if self.redact_query_values:
+            c2_urls = [self._redact_sensitive_query_params(u) for u in c2_urls]
+        network_iocs = data.get("c2_ips", []) + data.get("c2_domains", []) + c2_urls
         registry_keys = data.get("registry_keys", [])
         mutexes = data.get("mutexes", [])
 
@@ -690,6 +795,11 @@ class SabreAnalyzer:
                 escaped.append(ch)
         return "".join(escaped)
 
+    @classmethod
+    def _sanitize_suricata_msg(cls, raw_value: str) -> str:
+        """Sanitizes untrusted text for single-line Suricata msg strings and comments."""
+        return cls.SURICATA_MSG_UNSAFE_PATTERN.sub("_", raw_value)
+
     @staticmethod
     def _derive_base_sid(sha256_hex: str) -> int:
         """Derives a deterministic base SID in the local rule range (9000000 - 9999999) with 40-SID spacing."""
@@ -700,7 +810,7 @@ class SabreAnalyzer:
         base_sid = self._derive_base_sid(data["sha256"])
         sid_counter = base_sid
         rules: List[str] = []
-        safe_fname = self._escape_suricata_content(data["filename"])
+        safe_fname = self._sanitize_suricata_msg(data["filename"])
 
         # 1. HTTP URI Rules
         uri_list = list(data.get("uri_patterns") or [])
@@ -725,9 +835,10 @@ class SabreAnalyzer:
         # 2. DNS & TLS SNI Rules for Extracted Domains
         for domain in (data.get("c2_domains") or [])[:10]:
             escaped_dom = self._escape_suricata_content(domain)
+            safe_dom_msg = self._sanitize_suricata_msg(domain)
             rules.append(
                 f"alert dns $HOME_NET any -> any any (\n"
-                f'    msg:"SABRE-CNC Suspected Static DNS Query [{safe_fname} - {escaped_dom}]";\n'
+                f'    msg:"SABRE-CNC Suspected Static DNS Query [{safe_fname} - {safe_dom_msg}]";\n'
                 f'    dns.query; content:"{escaped_dom}"; nocase; endswith;\n'
                 f"    classtype:trojan-activity;\n"
                 f'    reference:hashes,sha256:{data["sha256"]};\n'
@@ -738,7 +849,7 @@ class SabreAnalyzer:
 
             rules.append(
                 f"alert tls $HOME_NET any -> $EXTERNAL_NET any (\n"
-                f'    msg:"SABRE-CNC Suspected Static TLS SNI [{safe_fname} - {escaped_dom}]";\n'
+                f'    msg:"SABRE-CNC Suspected Static TLS SNI [{safe_fname} - {safe_dom_msg}]";\n'
                 f"    flow:established,to_server;\n"
                 f'    tls.sni; content:"{escaped_dom}"; nocase; endswith;\n'
                 f"    classtype:trojan-activity;\n"
@@ -749,7 +860,10 @@ class SabreAnalyzer:
             sid_counter += 1
 
         # 3. Direct C2 IP Egress Rule
-        c2_ips = data.get("c2_ips") or []
+        c2_ips = [
+            str(ip) for ip in (data.get("c2_ips") or [])
+            if self._is_valid_ip(str(ip))
+        ]
         if c2_ips:
             ip_group = "[" + ",".join(c2_ips[:20]) + "]" if len(c2_ips) > 1 else c2_ips[0]
             rules.append(
@@ -765,7 +879,7 @@ class SabreAnalyzer:
 
         if not rules:
             rules.append(
-                f"# No network indicators (IPs, Domains, or URIs) extracted from {data['filename']} "
+                f"# No network indicators (IPs, Domains, or URIs) extracted from {safe_fname} "
                 f"(SHA256: {data['sha256']})"
             )
 
@@ -775,10 +889,11 @@ class SabreAnalyzer:
         print(f"   |-- Suricata Rules saved: {out_path} ({len(rules)} block(s))")
         return out_path
 
-    @staticmethod
-    def _escape_sigma_single_quote(val: str) -> str:
-        """Escapes single quotes for YAML single-quoted scalars ('' in YAML)."""
-        return val.replace("'", "''")
+    @classmethod
+    def _escape_sigma_single_quote(cls, val: str) -> str:
+        """Sanitizes control characters and escapes single quotes for YAML single-quoted scalars."""
+        cleaned = cls.CONTROL_CHAR_PATTERN.sub("_", str(val))
+        return cleaned.replace("'", "''")
 
     def _export_sigma(self, data: Dict[str, Any]) -> Path:
         reg_keys = list(data.get("registry_keys") or [])
@@ -800,11 +915,11 @@ class SabreAnalyzer:
                 f"      - '{self._escape_sigma_single_quote(k)}'" for k in reg_keys[:25]
             )
             yaml_docs.append(
-                f"title: SABRE Persistence Detection for {safe_fname}\n"
+                f"title: 'SABRE Persistence Detection for {safe_fname}'\n"
                 f"id: {reg_rule_id}\n"
                 f"status: experimental\n"
-                f"description: Automatically generated Sigma rule from SABRE static heuristic analysis of {safe_fname} (SHA256: {data['sha256']}).\n"
-                f"author: SABRE (Static Artifact & Binary Rule Engine)\n"
+                f"description: 'Automatically generated Sigma rule from SABRE static heuristic analysis of {safe_fname} (SHA256: {data['sha256']}).'\n"
+                f"author: 'SABRE (Static Artifact & Binary Rule Engine)'\n"
                 f"date: {today}\n"
                 f"logsource:\n"
                 f"  category: registry_event\n"
@@ -819,7 +934,7 @@ class SabreAnalyzer:
                 f"level: high"
             )
 
-        # Document 2: Process Creation / Cryptographic Hash & Filename Execution Rule
+        # Document 2: Process Creation / Cryptographic Hash Execution Rule
         proc_rule_id = uuid.uuid5(uuid.NAMESPACE_OID, f"sabre:sigma:process:{data['sha256']}")
         hash_filters = [f"      - 'SHA256={data['sha256']}'"]
         if data.get("md5"):
@@ -835,11 +950,11 @@ class SabreAnalyzer:
         )
 
         yaml_docs.append(
-            f"title: SABRE Suspicious Binary Execution - {safe_fname}\n"
+            f"title: 'SABRE Suspicious Binary Execution - {safe_fname}'\n"
             f"id: {proc_rule_id}\n"
             f"status: experimental\n"
-            f"description: Detects execution of binary {safe_fname} via cryptographic hashes extracted by SABRE.{mutex_note}\n"
-            f"author: SABRE (Static Artifact & Binary Rule Engine)\n"
+            f"description: 'Detects execution of binary {safe_fname} via cryptographic hashes extracted by SABRE.{mutex_note}'\n"
+            f"author: 'SABRE (Static Artifact & Binary Rule Engine)'\n"
             f"date: {today}\n"
             f"logsource:\n"
             f"  category: process_creation\n"
@@ -848,9 +963,7 @@ class SabreAnalyzer:
             f"  selection_hashes:\n"
             f"    Hashes|contains:\n"
             f"{hash_block}\n"
-            f"  selection_filename:\n"
-            f"    OriginalFileName: '{safe_fname}'\n"
-            f"  condition: selection_hashes or selection_filename\n"
+            f"  condition: selection_hashes\n"
             f"falsepositives:\n"
             f"  - Unlikely for cryptographic hash match\n"
             f"level: critical"
@@ -889,7 +1002,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         "--min-length",
         type=int,
         default=5,
-        help="Minimum printable string length to extract (default: 5).",
+        help="Minimum printable string length to extract, >= 3 (default: 5).",
     )
     parser.add_argument(
         "-r",
@@ -913,6 +1026,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=100,
         help="Maximum bytes (in MB) per sample to scan for strings in memory (default: 100).",
     )
+    parser.add_argument(
+        "--redact-query-values",
+        action="store_true",
+        help="Redact sensitive URL query parameter values (tokens, keys, emails, sessions) in exported RFC payloads.",
+    )
     return parser.parse_args(argv)
 
 
@@ -931,5 +1049,6 @@ if __name__ == "__main__":
         include_private_ips=args.include_private_ips,
         demo_fallbacks=args.demo_fallbacks,
         max_file_size_mb=args.max_size_mb,
+        redact_query_values=args.redact_query_values,
     )
     analyzer.run()
