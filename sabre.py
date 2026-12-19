@@ -7,22 +7,40 @@ Description: Self-contained, air-gapped static binary analyzer that extracts ope
 """
 
 import argparse
+import bz2
 import datetime
+import gzip
 import hashlib
+import io
 import ipaddress
 import json
+import lzma
 import math
 import os
 import re
 import stat
 import struct
 import sys
+import tarfile
 import tempfile
 import uuid
+import zipfile
+import zlib
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 from urllib.parse import urlsplit
+
+from sabre_forensics import (  # noqa: E402  (local stdlib-only forensic module)
+    EncryptedUnsupported,
+    ImageError,
+    UnsupportedFormat,
+    analyze_image,
+    detect_image_format,
+    iter_archive_members,
+    iter_filesystem_files,
+    open_image,
+)
 
 
 class SabreAnalyzer:
@@ -178,6 +196,10 @@ class SabreAnalyzer:
         demo_fallbacks: bool = False,
         max_file_size_mb: int = 100,
         redact_query_values: bool = False,
+        image_depth: int = 3,
+        max_image_size_mb: int = 4096,
+        max_extracted_files: int = 5000,
+        max_extracted_file_mb: int = 100,
     ):
         self.sample_dir = Path(sample_dir)
         if int(min_string_length) < 3:
@@ -190,6 +212,10 @@ class SabreAnalyzer:
         if int(max_file_size_mb) < 1:
             print(f"[*] Note: max_file_size_mb ({max_file_size_mb}) clamped to minimum supported value of 1 MB.")
         self.max_file_size_bytes = max(1, int(max_file_size_mb)) * 1024 * 1024
+        self.image_depth = max(0, int(image_depth))
+        self.max_image_size_bytes = max(1, int(max_image_size_mb)) * 1024 * 1024
+        self.max_extracted_files = max(1, int(max_extracted_files))
+        self.max_extracted_file_bytes = max(1, int(max_extracted_file_mb)) * 1024 * 1024
         self._seen_output_names: Dict[str, str] = {}
 
         len_bytes = str(self.min_string_length).encode("ascii")
@@ -213,11 +239,14 @@ class SabreAnalyzer:
             print(f"[+] Please place target binaries into '{self.sample_dir}/' and re-run.")
             return []
 
-        iterator = self.sample_dir.rglob("*") if self.recursive else self.sample_dir.iterdir()
-        files = sorted([
-            f for f in iterator
-            if not f.is_symlink() and f.is_file() and f.suffix.lower() != ".md"
-        ])
+        if self.sample_dir.is_file():
+            files = [self.sample_dir]
+        else:
+            iterator = self.sample_dir.rglob("*") if self.recursive else self.sample_dir.iterdir()
+            files = sorted([
+                f for f in iterator
+                if not f.is_symlink() and f.is_file() and f.suffix.lower() != ".md"
+            ])
         if not files:
             print(f"[-] No sample files found in '{self.sample_dir}/'. Add binaries to analyze.")
             return []
@@ -227,6 +256,11 @@ class SabreAnalyzer:
         results = []
         for file_path in files:
             try:
+                # Route forensic images / archives through the image pipeline.
+                if detect_image_format(file_path) not in (None, "unsupported"):
+                    image_results = self._analyze_image_file(file_path)
+                    results.extend(image_results)
+                    continue
                 artifact_data = self._analyze_file(file_path)
                 if artifact_data is not None:
                     results.append(artifact_data)
@@ -628,8 +662,25 @@ class SabreAnalyzer:
             raise
 
     def _analyze_file(self, file_path: Path) -> Dict[str, Any]:
+        """Read a sample file from disk, then delegate to _analyze_bytes."""
         print(f"\n[+] Analyzing: {file_path.name}")
         content, hashes, file_size = self._read_sample_bytes(file_path)
+        return self._analyze_bytes(content, file_path.name, hashes, file_size, source_path=file_path)
+
+    def _analyze_bytes(
+        self,
+        content: bytes,
+        filename: str,
+        hashes: Dict[str, str],
+        file_size: int,
+        source_path: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        """Core analysis logic shared by regular files and files carved from images.
+
+        Runs metadata inspection, string extraction, IOC extraction, demo
+        fallbacks, and RFC/Suricata/Sigma export.  Does not read from disk.
+        """
+        print(f"\n[+] Analyzing: {filename}")
         metadata = self._inspect_binary_metadata(content, file_size)
         strings = self._extract_strings(content)
         # Release raw binary buffer immediately after string extraction
@@ -663,10 +714,10 @@ class SabreAnalyzer:
                 registry_keys = ["Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Persistence"]
                 used_fallbacks = True
 
-        output_stem = self._resolve_output_stem(file_path.name, hashes["sha256"])
+        output_stem = self._resolve_output_stem(filename, hashes["sha256"])
 
         artifact_data: Dict[str, Any] = {
-            "filename": file_path.name,
+            "filename": filename,
             "output_stem": output_stem,
             "md5": hashes["md5"],
             "sha1": hashes["sha1"],
@@ -683,6 +734,7 @@ class SabreAnalyzer:
             "uri_pattern": uri_patterns[0] if uri_patterns else None,
             "registry_key": registry_keys[0] if registry_keys else None,
             "used_demo_fallbacks": used_fallbacks,
+            "source_path": str(source_path) if source_path else None,
         }
 
         print(
@@ -700,6 +752,95 @@ class SabreAnalyzer:
         self._export_suricata(artifact_data)
         self._export_sigma(artifact_data)
         return artifact_data
+
+    def _analyze_image_file(self, file_path: Path) -> List[Dict[str, Any]]:
+        """Analyze a forensic image or archive by extracting embedded files.
+
+        Each carved file is routed through the existing _analyze_bytes pipeline
+        so all current capabilities (PE metadata, entropy, IOC extraction,
+        RFC/Suricata/Sigma export) apply to files from images.
+        """
+        results: List[Dict[str, Any]] = []
+        fmt = detect_image_format(file_path)
+        print(f"\n[+] Forensic image: {file_path.name} (format={fmt})")
+
+        # Encrypted volumes: report unsupported, never decrypt.
+        if fmt == "encrypted_unsupported":
+            print(f"   [!] {file_path.name} is an encrypted volume; decryption not supported.")
+            return results
+        if fmt == "unsupported":
+            print(f"   [!] {file_path.name}: unrecognized or unsupported image format.")
+            return results
+
+        # Archives: iterate members directly (no filesystem walk needed).
+        if fmt in ("zip", "tar", "gzip", "bzip2", "xz"):
+            for member_name, data in iter_archive_members(
+                file_path, fmt, self.max_extracted_file_bytes, self.max_extracted_files
+            ):
+                if len(results) >= self.max_extracted_files:
+                    break
+                hashes = {
+                    "md5": __import__("hashlib").md5(data).hexdigest(),
+                    "sha1": __import__("hashlib").sha1(data).hexdigest(),
+                    "sha256": __import__("hashlib").sha256(data).hexdigest(),
+                }
+                try:
+                    results.append(
+                        self._analyze_bytes(data, member_name, hashes, len(data), source_path=file_path)
+                    )
+                except Exception as exc:  # pragma: no cover - per-member guard
+                    print(f"   [!] Error analyzing archive member '{member_name}': {exc}")
+            return results
+
+        # Container images: open, detect filesystem, walk files.
+        try:
+            image = open_image(file_path, fmt, self.max_image_size_bytes)
+        except (ImageError, UnsupportedFormat, EncryptedUnsupported) as exc:
+            print(f"   [!] Could not open image {file_path.name}: {exc}")
+            return results
+
+        with image:
+            summary = analyze_image(file_path, self.max_image_size_bytes, self.max_extracted_files, self.max_extracted_file_bytes, self.image_depth)
+            if summary.get("error"):
+                print(f"   [!] Image analysis note: {summary['error']}")
+            fs = summary.get("filesystem") or "unknown"
+            print(f"   |-- Filesystem: {fs} | Partitions: {len(summary.get('partitions', []))} | Files: {summary.get('file_count', 0)}")
+
+            if fs == "unknown":
+                # Yield the whole image as one file for raw scanning.
+                data = image.read(0, min(image.size(), self.max_extracted_file_bytes))
+                hashes = {
+                    "md5": __import__("hashlib").md5(data).hexdigest(),
+                    "sha1": __import__("hashlib").sha1(data).hexdigest(),
+                    "sha256": __import__("hashlib").sha256(data).hexdigest(),
+                }
+                try:
+                    results.append(
+                        self._analyze_bytes(data, file_path.name, hashes, len(data), source_path=file_path)
+                    )
+                except Exception as exc:
+                    print(f"   [!] Error analyzing raw image {file_path.name}: {exc}")
+                return results
+
+            try:
+                for member_name, data in iter_filesystem_files(image, fs, self.max_extracted_files, self.max_extracted_file_bytes):
+                    if len(results) >= self.max_extracted_files:
+                        break
+                    hashes = {
+                        "md5": __import__("hashlib").md5(data).hexdigest(),
+                        "sha1": __import__("hashlib").sha1(data).hexdigest(),
+                        "sha256": __import__("hashlib").sha256(data).hexdigest(),
+                    }
+                    try:
+                        results.append(
+                            self._analyze_bytes(data, member_name, hashes, len(data), source_path=file_path)
+                        )
+                    except Exception as exc:  # pragma: no cover - per-file guard
+                        print(f"   [!] Error analyzing carved file '{member_name}': {exc}")
+            except ImageError as exc:
+                print(f"   [!] Filesystem walk error: {exc}")
+
+        return results
 
     @classmethod
     def _redact_sensitive_query_params(cls, url_or_uri: str) -> str:
@@ -1031,6 +1172,30 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Redact sensitive URL query parameter values (tokens, keys, emails, sessions) in exported RFC payloads.",
     )
+    parser.add_argument(
+        "--image-depth",
+        type=int,
+        default=3,
+        help="Maximum recursion depth when walking filesystems inside forensic images (default: 3).",
+    )
+    parser.add_argument(
+        "--max-image-size-mb",
+        type=int,
+        default=4096,
+        help="Maximum logical size (MB) of a forensic image to open (default: 4096).",
+    )
+    parser.add_argument(
+        "--max-extracted-files",
+        type=int,
+        default=5000,
+        help="Maximum number of files to extract from a forensic image or archive (default: 5000).",
+    )
+    parser.add_argument(
+        "--max-extracted-file-mb",
+        type=int,
+        default=100,
+        help="Maximum size (MB) per extracted file from an image/archive (default: 100).",
+    )
     return parser.parse_args(argv)
 
 
@@ -1050,5 +1215,9 @@ if __name__ == "__main__":
         demo_fallbacks=args.demo_fallbacks,
         max_file_size_mb=args.max_size_mb,
         redact_query_values=args.redact_query_values,
+        image_depth=args.image_depth,
+        max_image_size_mb=args.max_image_size_mb,
+        max_extracted_files=args.max_extracted_files,
+        max_extracted_file_mb=args.max_extracted_file_mb,
     )
     analyzer.run()

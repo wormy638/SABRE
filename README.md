@@ -58,6 +58,11 @@ usage: sabre [-h] [-o OUTPUT_DIR] [-m MIN_LENGTH] [-r] [--include-private-ips]
 | `--include-private-ips` | `False` | Include RFC 1918 private IPv4 addresses (e.g., `10.x.x.x`, `192.168.x.x`) for internal lab samples. |
 | `--demo-fallbacks` | `False` | Populate mock fallback IOCs when a sample has no embedded indicators (useful for pipeline testing). |
 | `--max-size-mb` | `100` | Maximum megabytes per file to scan for strings in memory (full-file hashes are still computed). |
+| `--redact-query-values` | `False` | Redact sensitive URL query parameter values (tokens, keys, emails, sessions) in exported RFC payloads. |
+| `--image-depth` | `3` | Maximum recursion depth when walking filesystems inside forensic images (default: 3). |
+| `--max-image-size-mb` | `4096` | Maximum logical size (MB) of a forensic image to open (default: 4096). |
+| `--max-extracted-files` | `5000` | Maximum number of files to extract from a forensic image or archive (default: 5000). |
+| `--max-extracted-file-mb` | `100` | Maximum size (MB) per extracted file from an image/archive (default: 100). |
 
 ### Common CLI Examples
 
@@ -76,7 +81,59 @@ usage: sabre [-h] [-o OUTPUT_DIR] [-m MIN_LENGTH] [-r] [--include-private-ips]
 
 ---
 
-## 4. What SABRE Extracts & Generates
+## 5. Forensic Image Support
+
+SABRE can analyze forensic disk images and archives directly. Point it at an image file (or a directory containing images) and SABRE will auto-detect the format, extract embedded files, and run each through the existing IOC pipeline (PE metadata, entropy, string extraction, RFC/Suricata/Sigma export).
+
+### Supported formats
+
+| Category | Formats | Detection |
+|----------|---------|-----------|
+| Disk images | RAW/dd, `.img`, `.001` | Magic bytes / size heuristic |
+| Expert Witness | `.E01`, `.Ex01` (multi-segment) | `EVF` header magic |
+| QEMU | `.qcow2` | `QFI\xfb` magic |
+| Virtual Hard Disk | `.vhd` (fixed/dynamic) | `conectix` footer cookie |
+| VMDK | `.vmdk` (sparse extent) | `KDMV` magic |
+| Archives | `.zip`, `.tar`, `.gz`, `.bz2`, `.xz` | `PK`, `ustar`, `\x1f\x8b`, `BZh`, `\xfd7zXZ` magic |
+| ISO9660 | `.iso` | `CD001` at sector 16 |
+| Encrypted | LUKS, BitLocker | Detected and reported as unsupported |
+
+### Filesystems inside disk images
+
+SABRE walks the following filesystems inside container images:
+- FAT12/16/32
+- NTFS (MFT-based, resident and non-resident `$DATA`)
+- ext2/3/4 (direct blocks)
+- ISO9660
+
+Partition tables (MBR, GPT) are parsed for raw disk images.
+
+### Security boundaries
+
+- All image access is **read-only** — source evidence is never mutated.
+- Extracted files are **never executed**.
+- Encrypted volumes (LUKS, BitLocker) are **detected and reported as unsupported** — never decrypted.
+- Decompression is **bounded** to resist zip-bomb and decompression-bomb attacks.
+- Size, file-count, and depth limits are enforced via `--max-image-size-mb`, `--max-extracted-files`, `--max-extracted-file-mb`, and `--image-depth`.
+
+### Examples
+
+```bash
+# Analyze a single E01 image
+python sabre.py evidence.E01 -o ./output
+
+# Analyze a directory containing mixed images and binaries
+python sabre.py ./forensics -r -o ./output
+
+# Limit extraction to prevent resource exhaustion
+python sabre.py image.dd --max-extracted-files 100 --max-extracted-file-mb 10
+```
+
+Each carved file receives its own RFC/Suricata/Sigma artifacts, named after the extracted file (e.g., `RFC_IOCFILE.TXT.json`).
+
+---
+
+## 6. What SABRE Extracts & Generates
 
 ### Static Binary Metadata
 * **Cryptographic Hashes**: `MD5`, `SHA-1`, and `SHA-256`.
@@ -103,7 +160,7 @@ usage: sabre [-h] [-o OUTPUT_DIR] [-m MIN_LENGTH] [-r] [--include-private-ips]
 
 ---
 
-## 5. Programmatic Usage
+## 7. Programmatic Usage
 
 You can import `SabreAnalyzer` directly into other Python automation workflows:
 
