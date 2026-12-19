@@ -2,3 +2,10 @@ __pycache__/
 *.py[cod]
 *$py.class
 .*.tmp
+
+# Analysis output directories
+forensics_outputs/
+graphify-out/
+outputs_test/
+test_outputs/
+test_samples/
