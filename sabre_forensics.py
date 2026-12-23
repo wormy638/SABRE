@@ -1115,6 +1115,10 @@ def iter_ext(image: ImageSource, max_files: int, max_file_bytes: int) -> Iterato
     if len(sb) < 0x5C or struct.unpack_from("<H", sb, 0x38)[0] != EXT_MAGIC:
         return
     log_bs = struct.unpack_from("<I", sb, 0x18)[0]
+    # Validate log_bs against an allowlist before the bit-shift to prevent
+    # computational amplification from an attacker-chosen superblock value.
+    if log_bs not in (0, 1, 2):
+        return
     block_size = 1024 << log_bs
     blocks_per_group = struct.unpack_from("<I", sb, 0x20)[0]
     inodes_per_group = struct.unpack_from("<I", sb, 0x28)[0]

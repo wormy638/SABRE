@@ -4,6 +4,7 @@ __pycache__/
 .*.tmp
 
 # Analysis output directories
+.audit-out/
 forensics_outputs/
 graphify-out/
 outputs_test/
