@@ -8,6 +8,7 @@ __pycache__/
 .audit-packets/
 forensics_outputs/
 graphify-out/
+memory_test_output/
 outputs_test/
 test_outputs/
 test_samples/

@@ -5,6 +5,7 @@ Author: Kinetic Defense / Engineering Automation
 Description: Self-contained, air-gapped static binary analyzer that extracts operational IOCs
              and exports Change Management RFCs, Suricata network rules, and Sigma host rules.
 """
+__version__ = "1.0.0"
 
 import argparse
 import bz2
