@@ -5,6 +5,7 @@ __pycache__/
 
 # Analysis output directories
 .audit-out/
+.audit-packets/
 forensics_outputs/
 graphify-out/
 outputs_test/

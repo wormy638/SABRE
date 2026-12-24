@@ -1,6 +1,22 @@
-# SABRE: Quick User Guide
+<p align="center">
+  <img src="assets/sabre-logo.png" alt="SABRE" width="160" />
+</p>
 
-**SABRE** (**S**tatic **A**rtifact & **B**inary **R**ule **E**ngine — [`sabre.py`](sabre.py)) is a self-contained, zero-dependency Python tool for rapid static analysis of raw binaries and executables in air-gapped environments. Using safe, read-only file handling and heuristic extraction, it parses binary metadata and embedded indicators of compromise (IOCs) to generate ready-to-deploy containment and detection artifacts.
+# SABRE
+
+**Static Artifact & Binary Rule Engine (`sabre.py`)**
+
+Zero-dependency static triage for air-gapped environments. Point SABRE at raw binaries, archives, or forensic disk images and generate prioritized containment payloads, Suricata rules, and Sigma YAML in one pass.
+
+- **Single file, Python stdlib only:** Runs on Windows, Linux, and macOS (Python 3.8+) with no `pip` installs and no internet access.
+- **Read-only binary and image triage:** Parses PE, ELF, and Mach-O headers alongside RAW/dd, E01, qcow2, VHD, VMDK, ISO9660, and standard archives across NTFS, FAT, and ext2/3/4. Never executes extracted files and bounds decompression against zip bombs.
+- **Containment and detection out of the box:** Extracts hashes, per-section Shannon entropy, network IOCs, persistence registry keys, and mutexes, then exports RFC JSON, deterministic Suricata rules (SID `9000000+`), and UUIDv5 Sigma YAML.
+
+```bash
+# Analyze a directory of samples or a forensic disk image
+python sabre.py ./samples -o ./outputs
+python sabre.py evidence.E01 -o ./outputs
+```
 
 ---
 
